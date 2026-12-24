@@ -1,0 +1,26 @@
+[
+  {
+    "id": "chess",
+    "name": "Шахматы",
+    "version": 1,
+    "size": "1.6 МБ",
+    "mark": "♞",
+    "file": "chess.html"
+  },
+  {
+    "id": "draughts_chess",
+    "name": "Шашки",
+    "version": 1,
+    "size": "12 КБ",
+    "mark": "◎",
+    "file": "draughts_chess.html"
+  },
+  {
+    "id": "roulette",
+    "name": "Зубная рулетка",
+    "version": 1,
+    "size": "10 МБ",
+    "mark": "⚀",
+    "file": "roulette.html"
+  }
+]
