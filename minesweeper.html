@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Сапёр</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#578a34;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block;margin:0 auto}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let k = 1;
+function fit() {
+  const r = window.devicePixelRatio || 1;
+  k = Math.min(innerWidth / 800, innerHeight / 600) || 1;
+  cv.style.width = 800 * k + 'px'; cv.style.height = 600 * k + 'px';
+  cv.width = Math.round(800 * k * r); cv.height = Math.round(600 * k * r);
+}
+addEventListener('resize', fit); fit();
+  let audioCtx = null;
+  function tone(freq, dur, type = 'sine', vol = 0.07, endFreq = null) {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (!audioCtx) return;
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const t = audioCtx.currentTime;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(freq, t);
+      if (endFreq !== null) o.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t + dur);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(t); o.stop(t + dur + 0.02);
+    } catch (_) {}
+  }
+
+
+const LEVELS = [['Легко', 10, 8, 10], ['Средне', 15, 11, 28], ['Сложно', 18, 13, 45]];
+let level = 0, cols = 10, rows = 8, mineCount = 10, grid = [], firstClick = true, over = false, won = false, flagMode = false;
+let flags = 0, opened = 0, sec = 0, tId = null, endAt = 0, shake = 0, parts = [];
+const TOP = 72;
+let CS = 66, BX = 70, BY = 72;
+const NUM = ['', '#1976d2', '#388e3c', '#d32f2f', '#7b1fa2', '#ff8f00', '#0097a7', '#424242', '#9e9e9e'];
+const BOOM = ['#db3236', '#f4840d', '#f4c20d', '#008744', '#4885ed', '#b648f2', '#ed44b5', '#48e6f1'];
+
+function newGame() {
+  if (tId) { clearInterval(tId); tId = null; }
+  sec = 0; flags = 0; opened = 0; firstClick = true; over = false; won = false; parts = []; shake = 0;
+  cols = LEVELS[level][1]; rows = LEVELS[level][2]; mineCount = LEVELS[level][3];
+  CS = Math.floor(Math.min(800 / cols, (600 - TOP) / rows));
+  BX = Math.floor((800 - cols * CS) / 2); BY = TOP + Math.floor((600 - TOP - rows * CS) / 2);
+  grid = Array.from({ length: cols * rows }, () => ({ mine: false, open: false, flag: false, n: 0, at: 0, dot: '' }));
+}
+  function idx(r, c) { return r * cols + c; }
+  function neighbors(i) {
+    const r = (i / cols) | 0, c = i % cols, out = [];
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      if (!dr && !dc) continue;
+      const nr = r + dr, nc = c + dc;
+      if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) out.push(idx(nr, nc));
+    }
+    return out;
+  }
+
+  function isSolvable(mines, nums, safe) {
+    const N = cols * rows;
+    const knownOpen = new Uint8Array(N);
+    const knownMine = new Uint8Array(N);
+    const reveal = (start) => {
+      const q = [start];
+      while (q.length) {
+        const cur = q.pop();
+        if (knownOpen[cur] || knownMine[cur]) continue;
+        knownOpen[cur] = 1;
+        if (nums[cur] === 0) {
+          for (const j of neighbors(cur)) if (!knownOpen[j]) q.push(j);
+        }
+      }
+    };
+    reveal(safe);
+
+    let progress = true;
+    while (progress) {
+      progress = false;
+      const clues = [];
+      for (let i = 0; i < N; i++) {
+        if (!knownOpen[i] || nums[i] === 0) continue;
+        const hidden = [];
+        let flagged = 0;
+        for (const j of neighbors(i)) {
+          if (knownMine[j]) flagged++;
+          else if (!knownOpen[j]) hidden.push(j);
+        }
+        if (hidden.length === 0) continue;
+        const rem = nums[i] - flagged;
+        if (rem === 0) {
+          for (const j of hidden) { reveal(j); progress = true; }
+        } else if (rem === hidden.length) {
+          for (const j of hidden) { knownMine[j] = 1; progress = true; }
+        } else {
+          clues.push({ h: hidden, r: rem });
+        }
+      }
+      // Subset deduction rule
+      if (!progress && clues.length > 1) {
+        for (let a = 0; a < clues.length && !progress; a++) {
+          for (let b = 0; b < clues.length && !progress; b++) {
+            if (a === b) continue;
+            const A = clues[a], B = clues[b];
+            if (A.h.length >= B.h.length) continue;
+            let isSub = true;
+            for (const x of A.h) if (!B.h.includes(x)) { isSub = false; break; }
+            if (!isSub) continue;
+            const diff = B.h.filter(x => !A.h.includes(x));
+            const diffR = B.r - A.r;
+            if (diffR === 0) {
+              for (const x of diff) { reveal(x); progress = true; }
+            } else if (diffR === diff.length) {
+              for (const x of diff) { knownMine[x] = 1; progress = true; }
+            }
+          }
+        }
+      }
+    }
+    let openedCount = 0;
+    for (let i = 0; i < N; i++) if (knownOpen[i]) openedCount++;
+    return openedCount === N - mineCount;
+  }
+
+  function placeMines(safe) {
+    const N = cols * rows;
+    const forbid = new Set([safe, ...neighbors(safe)]);
+    let bestMines = null, bestNums = null;
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const mines = new Uint8Array(N);
+      let placed = 0;
+      while (placed < mineCount) {
+        const i = (Math.random() * N) | 0;
+        if (forbid.has(i) || mines[i]) continue;
+        mines[i] = 1;
+        placed++;
+      }
+      const nums = new Uint8Array(N);
+      for (let i = 0; i < N; i++) {
+        if (mines[i]) continue;
+        nums[i] = neighbors(i).reduce((a, j) => a + mines[j], 0);
+      }
+      bestMines = mines; bestNums = nums;
+      if (isSolvable(mines, nums, safe)) break;
+    }
+    for (let i = 0; i < N; i++) {
+      grid[i].mine = !!bestMines[i];
+      grid[i].n = bestNums[i];
+    }
+  }
+
+
+function stop() { if (tId) { clearInterval(tId); tId = null; } over = true; endAt = performance.now(); }
+function cellXY(i) { return { x: BX + (i % cols) * CS, y: BY + ((i / cols) | 0) * CS, s: CS }; }
+function burst(x, y, colors, n, power) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, v = power * (0.3 + Math.random());
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - power * 0.6, r: 2 + Math.random() * 5,
+      c: colors[(Math.random() * colors.length) | 0], life: 0.6 + Math.random() * 0.8 });
+  }
+}
+function openCell(i) {
+  const cell = grid[i];
+  if (over || cell.open || cell.flag) return;
+  if (firstClick) { firstClick = false; placeMines(i); tId = setInterval(() => sec++, 1000); }
+  const now = performance.now();
+  if (cell.mine) {
+    stop(); shake = 1;
+    const p = cellXY(i);
+    burst(p.x + p.s / 2, p.y + p.s / 2, ['#ff5722', '#ffca28', '#ffffff', '#616161'], 120, 320);
+    const col = i % cols, row = (i / cols) | 0;
+    grid.forEach((c, j) => { if (c.mine) { c.open = true; c.dot = BOOM[(Math.random() * BOOM.length) | 0]; c.at = now + Math.hypot(j % cols - col, ((j / cols) | 0) - row) * 70; } });
+    tone(160, 0.45, 'sawtooth', 0.14, 42);
+    return;
+  }
+  const q = [[i, 0]];
+  while (q.length) {                          // wave: cells open one ring after another
+    const [cur, d] = q.shift(), c = grid[cur];
+    if (c.open || c.flag) continue;
+    c.open = true; c.at = now + d * 35; opened++;
+    const p = cellXY(cur);                      // a piece of grass flies off
+    parts.push({ x: p.x + CS / 2, y: p.y + CS / 2, vx: (Math.random() - .5) * 160, vy: -90 - Math.random() * 120, size: CS * .8,
+      spin: (Math.random() - .5) * 9, a: 0, c: ((cur % cols) + ((cur / cols) | 0)) & 1 ? '#a2d149' : '#aad751', life: .55, wait: d * .035 });
+    if (c.n === 0) for (const j of neighbors(cur)) if (!grid[j].open && !grid[j].mine) q.push([j, d + 1]);
+  }
+  tone(420, 0.05, 'triangle', 0.05, 560);
+  if (opened === cols * rows - mineCount) {
+    won = true; stop();
+    for (let j = 0; j < 6; j++) burst(60 + j * 100, 250, ['#ffd54f', '#4fc3f7', '#f06292', '#81c784'], 30, 260);
+    tone(523, 0.14, 'triangle', 0.09);
+    setTimeout(() => tone(659, 0.14, 'triangle', 0.09), 110);
+    setTimeout(() => tone(784, 0.25, 'triangle', 0.1), 220);
+  }
+}
+function toggleFlag(i) {
+  const c = grid[i];
+  if (over || c.open) return;
+  c.flag = !c.flag; flags += c.flag ? 1 : -1; c.at = performance.now();
+  tone(c.flag ? 640 : 380, 0.06, 'sine', 0.05);
+}
+
+/* ---------- picture ---------- */
+function rr(x, y, w, h, r, fill) {
+  g.beginPath();
+  g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+  g.fillStyle = fill; g.fill();
+}
+function text(t, x, y, size_, color) {
+  g.font = '900 ' + size_ + 'px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = color; g.fillText(t, x, y);
+}
+function circle(x, y, r, color) { g.beginPath(); g.arc(x, y, r, 0, 6.2832); g.fillStyle = color; g.fill(); }
+function flag(x, y, s) {
+  g.fillStyle = 'rgba(0,0,0,.18)'; g.beginPath(); g.ellipse(x + s * .46, y + s * .8, s * .24, s * .07, 0, 0, 6.2832); g.fill();
+  g.strokeStyle = '#d93a1c'; g.lineWidth = s * .08; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(x + s * .38, y + s * .2); g.lineTo(x + s * .38, y + s * .78); g.stroke();
+  g.fillStyle = '#f23607'; g.beginPath(); g.moveTo(x + s * .38, y + s * .16); g.lineTo(x + s * .78, y + s * .34);
+  g.lineTo(x + s * .38, y + s * .54); g.closePath(); g.fill();
+}
+function tile(i, now) {
+  const c = grid[i], p = cellXY(i), s = p.s, x = p.x, y = p.y, dark = ((i % cols) + ((i / cols) | 0)) & 1;
+  if (c.open && now >= c.at) {
+    if (c.mine) {
+      g.fillStyle = c.dot; g.fillRect(x, y, s + .5, s + .5);
+      circle(x + s / 2, y + s / 2, s * .24, 'rgba(0,0,0,.42)');
+    } else {
+      g.fillStyle = dark ? '#d7b899' : '#e5c29f'; g.fillRect(x, y, s + .5, s + .5);
+      if (c.n) text(c.n, x + s / 2, y + s * .53, s * .62, NUM[c.n]);
+    }
+  } else {
+    g.fillStyle = dark ? '#a2d149' : '#aad751'; g.fillRect(x, y, s + .5, s + .5);
+    if (c.flag) {
+      flag(x, y, s);
+      if (over && !won && !c.mine) text('✕', x + s / 2, y + s * .5, s * .8, '#222');
+    }
+  }
+}
+/* darker rim where grass meets dug ground */
+function rims(now) {
+  g.fillStyle = '#87af3a';
+  const dug = (col, row) => { const c = grid[row * cols + col]; return c.open && !c.mine && now >= c.at; };
+  const w = Math.max(2, CS * .07);
+  for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
+    if (!dug(col, row)) continue;
+    const x = BX + col * CS, y = BY + row * CS;
+    if (row > 0 && !dug(col, row - 1)) g.fillRect(x, y, CS, w);
+    if (row < rows - 1 && !dug(col, row + 1)) g.fillRect(x, y + CS - w, CS, w);
+    if (col > 0 && !dug(col - 1, row)) g.fillRect(x, y, w, CS);
+    if (col < cols - 1 && !dug(col + 1, row)) g.fillRect(x + CS - w, y, w, CS);
+  }
+}
+function clock(x, y) {
+  circle(x, y, 17, '#f4c20d'); circle(x, y, 12, '#fff');
+  g.strokeStyle = '#444'; g.lineWidth = 3; g.beginPath(); g.moveTo(x, y - 8); g.lineTo(x, y); g.lineTo(x + 6, y); g.stroke();
+}
+const BTNS = [];
+function button(label, x, y, w, h, face, edge, size_, action, ink) {
+  rr(x, y, w, h, 16, edge); rr(x, y, w, h - 7, 16, face);
+  text(label, x + w / 2, y + (h - 7) / 2 + 1, size_, ink || '#fff');
+  BTNS.push({ x, y, w, h, action });
+}
+let previous = performance.now();
+function draw(now) {
+  const dt = Math.min(.05, (now - previous) / 1000); previous = now;
+  const r = cv.width / 800;
+  g.setTransform(r, 0, 0, r, 0, 0);
+  g.fillStyle = '#578a34'; g.fillRect(0, 0, 800, 600);
+  BTNS.length = 0;
+  g.fillStyle = '#4a752c'; g.fillRect(0, 0, 800, TOP);
+  button(LEVELS[level][0] + '  ▾', 12, 10, 160, 58, '#fff', '#c9d6bd', 26, () => { level = (level + 1) % 3; newGame(); }, '#303030');
+  flag(232, 12, 50); text(mineCount - flags, 312, 38, 32, '#fff');
+  clock(385, 36); text(String(Math.min(999, sec)).padStart(3, '0'), 445, 38, 32, '#fff');
+  button(flagMode ? 'Флажок' : 'Копать', 520, 10, 150, 58, flagMode ? '#f23607' : '#aad751', flagMode ? '#a82705' : '#7fa838', 26,
+    () => { flagMode = !flagMode; }, flagMode ? '#fff' : '#2f4a1c');
+  button('↻', 720, 10, 66, 58, '#fff', '#c9d6bd', 36, newGame, '#4a752c');
+
+  g.save();
+  if (shake > 0) { g.translate((Math.random() - .5) * 14 * shake, (Math.random() - .5) * 14 * shake); shake = Math.max(0, shake - dt * 1.8); }
+  for (let i = 0; i < grid.length; i++) tile(i, now);
+  rims(now);
+  g.restore();
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    if (p.wait > 0) { p.wait -= dt; continue; }
+    p.life -= dt; if (p.life <= 0) { parts.splice(i, 1); continue; }
+    p.vy += 620 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    g.globalAlpha = Math.min(1, p.life * 3);
+    if (p.size) {
+      const z = p.size * Math.min(1, p.life * 2);
+      p.a += p.spin * dt;
+      g.save(); g.translate(p.x, p.y); g.rotate(p.a); g.fillStyle = p.c; g.fillRect(-z / 2, -z / 2, z, z); g.restore();
+    } else circle(p.x, p.y, p.r, p.c);
+    g.globalAlpha = 1;
+  }
+  if (over && now - endAt > 1100) {
+    g.fillStyle = 'rgba(0,0,0,.45)'; g.fillRect(0, TOP, 800, 600 - TOP);
+    rr(250, 170, 300, 190, 20, '#4dc1f9');
+    clock(315, 225); text(won ? sec + ' с' : '– – –', 400, 227, 34, '#fff');
+    text(won ? 'Победа!' : 'Мина!', 400, 278, 30, '#fff');
+    button('↻  Ещё раз', 250, 376, 300, 68, '#4a752c', '#355520', 28, newGame);
+  }
+  requestAnimationFrame(draw);
+}
+cv.addEventListener('click', (e) => {
+  const b = cv.getBoundingClientRect();
+  const x = (e.clientX - b.left) / b.width * 800, y = (e.clientY - b.top) / b.height * 600;
+  for (let i = BTNS.length - 1; i >= 0; i--) {
+    const t = BTNS[i];
+    if (x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h) { t.action(); return; }
+  }
+  const col = Math.floor((x - BX) / CS), row = Math.floor((y - BY) / CS);
+  if (col < 0 || row < 0 || col >= cols || row >= rows) return;
+  (flagMode ? toggleFlag : openCell)(row * cols + col);
+});
+cv.addEventListener('contextmenu', (e) => {       // right click / long press = flag
+  e.preventDefault();
+  const b = cv.getBoundingClientRect();
+  const col = Math.floor(((e.clientX - b.left) / b.width * 800 - BX) / CS), row = Math.floor(((e.clientY - b.top) / b.height * 600 - BY) / CS);
+  if (col >= 0 && row >= 0 && col < cols && row < rows) toggleFlag(row * cols + col);
+});
+newGame();
+requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
