@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Дурак 3D</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0e1318;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+
+  // --- Audio ---
+  let audioCtx = null;
+  function playTone(freq, dur, type = 'sine', vol = 0.08, endFreq = null) {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (!audioCtx) return;
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const t = audioCtx.currentTime;
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(freq, t);
+      if (endFreq !== null) o.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), t + dur);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(t); o.stop(t + dur + 0.02);
+    } catch (_) {}
+  }
+  const sfxCard = () => playTone(320, 0.07, 'triangle', 0.06, 150);
+  const sfxFlip = () => playTone(520, 0.06, 'sine', 0.05, 760);
+  const sfxTake = () => playTone(240, 0.18, 'sawtooth', 0.04, 120);
+  const sfxWin = () => { playTone(523, 0.14, 'triangle', 0.09); setTimeout(() => playTone(659, 0.14, 'triangle', 0.09), 110); setTimeout(() => playTone(784, 0.25, 'triangle', 0.1), 220); };
+  const sfxLose = () => { playTone(320, 0.18, 'triangle', 0.08); setTimeout(() => playTone(260, 0.24, 'triangle', 0.08), 160); };
+
+  // --- Durak Engine (36 cards, Podkidnoy) ---
+  const SUITS = ['♠', '♥', '♦', '♣'];
+  const SUIT_COLOR = { '♠': '#182026', '♣': '#182026', '♥': '#c92a2a', '♦': '#c92a2a' };
+  const RANKS = [6, 7, 8, 9, 10, 11, 12, 13, 14];
+  const RANK_LABEL = { 6: '6', 7: '7', 8: '8', 9: '9', 10: '10', 11: 'В', 12: 'Д', 13: 'К', 14: 'Т' };
+
+  let state = null;
+  let botTimer = null;
+  let hitTargets = [];
+
+  function makeDeck() {
+    const d = [];
+    for (const s of SUITS) for (const r of RANKS) d.push({ s, r, id: s + r });
+    for (let i = d.length - 1; i > 0; i--) {
+      const j = (Math.random() * (i + 1)) | 0;
+      const tmp = d[i]; d[i] = d[j]; d[j] = tmp;
+    }
+    return d;
+  }
+
+  function cardPower(c, trump) { return (c.s === trump ? 100 : 0) + c.r; }
+  function canBeat(atk, def, trump) {
+    return def.s === atk.s ? def.r > atk.r : (def.s === trump && atk.s !== trump);
+  }
+  function sortHand(hand, trump) {
+    hand.sort((a, b) => {
+      const ta = a.s === trump ? 1 : 0, tb = b.s === trump ? 1 : 0;
+      if (ta !== tb) return ta - tb;
+      if (a.s !== b.s) return SUITS.indexOf(a.s) - SUITS.indexOf(b.s);
+      return a.r - b.r;
+    });
+  }
+  function dealUpTo6() {
+    const order = state.attacker === 'player' ? ['player', 'bot'] : ['bot', 'player'];
+    for (const who of order) {
+      const hand = who === 'player' ? state.player : state.bot;
+      while (hand.length < 6 && state.deck.length > 0) hand.push(state.deck.pop());
+    }
+    sortHand(state.player, state.trump);
+    sortHand(state.bot, state.trump);
+  }
+
+  function newGame() {
+    if (botTimer) { clearTimeout(botTimer); botTimer = null; }
+    const deck = makeDeck();
+    const trumpCard = deck[0];
+    state = {
+      deck,
+      trumpCard,
+      trump: trumpCard.s,
+      player: [],
+      bot: [],
+      table: [],
+      discard: 0,
+      attacker: 'player',
+      phase: 'attack',
+      status: 'Ваш ход — выберите карту'
+    };
+    dealUpTo6();
+    let pLow = 99, bLow = 99;
+    for (const c of state.player) if (c.s === state.trump && c.r < pLow) pLow = c.r;
+    for (const c of state.bot) if (c.s === state.trump && c.r < bLow) bLow = c.r;
+    if (bLow < pLow) {
+      state.attacker = 'bot';
+      state.status = 'Ход бота...';
+      scheduleBot(650);
+    }
+    sfxFlip();
+  }
+
+  function tableRanks() {
+    const set = new Set();
+    for (const p of state.table) { set.add(p.atk.r); if (p.def) set.add(p.def.r); }
+    return set;
+  }
+
+  function canPlayCard(card) {
+    if (state.phase === 'over') return false;
+    if (state.attacker === 'player' && state.phase === 'attack') {
+      if (state.table.length === 0) return true;
+      if (state.table.length >= 6 || state.bot.length === 0) return false;
+      return tableRanks().has(card.r);
+    }
+    if (state.attacker === 'bot' && state.phase === 'defend') {
+      const open = state.table.find(p => !p.def);
+      return open ? canBeat(open.atk, card, state.trump) : false;
+    }
+    return false;
+  }
+
+  function checkGameOver() {
+    if (state.deck.length > 0) return false;
+    const pe = state.player.length === 0, be = state.bot.length === 0;
+    if (pe || be) {
+      state.phase = 'over';
+      if (pe && be) state.status = 'Ничья!';
+      else if (pe) { state.status = 'Победа! Вы выиграли!'; sfxWin(); }
+      else { state.status = 'Вы проиграли (Дурак)'; sfxLose(); }
+      return true;
+    }
+    return false;
+  }
+
+  function finishBout(defTook) {
+    const atk = state.attacker;
+    const def = atk === 'player' ? 'bot' : 'player';
+    if (defTook) {
+      const target = def === 'player' ? state.player : state.bot;
+      for (const p of state.table) { target.push(p.atk); if (p.def) target.push(p.def); }
+      sfxTake();
+    } else {
+      state.discard += state.table.reduce((n, p) => n + 1 + (p.def ? 1 : 0), 0);
+      sfxFlip();
+    }
+    state.table = [];
+    dealUpTo6();
+    if (checkGameOver()) return;
+    state.attacker = defTook ? atk : def;
+    state.phase = 'attack';
+    if (state.attacker === 'player') {
+      state.status = defTook ? 'Бот взял! Ваш ход' : 'Бито! Ваш ход';
+    } else {
+      state.status = defTook ? 'Вы взяли. Ход бота...' : 'Бито! Ход бота...';
+      scheduleBot(650);
+    }
+  }
+
+  function playerPlayCard(idx) {
+    const c = state.player[idx];
+    if (!c || !canPlayCard(c)) return;
+    if (state.attacker === 'player' && state.phase === 'attack') {
+      state.player.splice(idx, 1);
+      state.table.push({ atk: c, def: null });
+      state.phase = 'defend';
+      state.status = 'Бот отбивается...';
+      sfxCard();
+      scheduleBot(550);
+    } else if (state.attacker === 'bot' && state.phase === 'defend') {
+      const open = state.table.find(p => !p.def);
+      if (!open) return;
+      state.player.splice(idx, 1);
+      open.def = c;
+      state.phase = 'attack';
+      state.status = 'Бот думает...';
+      sfxCard();
+      scheduleBot(550);
+    }
+  }
+
+  function playerActionBito() {
+    if (state.phase === 'attack' && state.attacker === 'player' && state.table.length > 0 && state.table.every(p => p.def)) finishBout(false);
+  }
+  function playerActionTake() {
+    if (state.phase === 'defend' && state.attacker === 'bot' && state.table.some(p => !p.def)) finishBout(true);
+  }
+
+  function scheduleBot(ms) {
+    if (botTimer) clearTimeout(botTimer);
+    botTimer = setTimeout(botStep, ms);
+  }
+
+  function botStep() {
+    botTimer = null;
+    if (!state || state.phase === 'over') return;
+    if (state.attacker === 'bot' && state.phase === 'attack') {
+      if (state.table.length === 0) {
+        state.bot.sort((a, b) => cardPower(a, state.trump) - cardPower(b, state.trump));
+        state.table.push({ atk: state.bot.shift(), def: null });
+        state.phase = 'defend';
+        state.status = 'Отбивайтесь!';
+        sfxCard();
+      } else {
+        const ranks = tableRanks();
+        let bestIdx = -1, bestP = 999;
+        if (state.table.length < 6 && state.player.length > 0) {
+          for (let i = 0; i < state.bot.length; i++) {
+            const c = state.bot[i];
+            if (!ranks.has(c.r)) continue;
+            if (state.deck.length > 0 && c.s === state.trump) continue;
+            const p = cardPower(c, state.trump);
+            if (p < bestP) { bestP = p; bestIdx = i; }
+          }
+        }
+        if (bestIdx >= 0) {
+          state.table.push({ atk: state.bot.splice(bestIdx, 1)[0], def: null });
+          state.phase = 'defend';
+          state.status = 'Бот подкинул — отбивайтесь!';
+          sfxCard();
+        } else {
+          finishBout(false);
+        }
+      }
+    } else if (state.attacker === 'player' && state.phase === 'defend') {
+      const open = state.table.find(p => !p.def);
+      if (!open) { state.phase = 'attack'; return; }
+      let bestIdx = -1, bestP = 999;
+      for (let i = 0; i < state.bot.length; i++) {
+        const c = state.bot[i];
+        if (!canBeat(open.atk, c, state.trump)) continue;
+        const p = cardPower(c, state.trump);
+        if (p < bestP) { bestP = p; bestIdx = i; }
+      }
+      if (bestIdx >= 0) {
+        open.def = state.bot.splice(bestIdx, 1)[0];
+        state.phase = 'attack';
+        state.status = 'Подкидывайте или нажмите «БИТО»';
+        sfxCard();
+        if (state.table.length >= 6 || state.bot.length === 0) {
+          botTimer = setTimeout(() => { if (state.phase === 'attack' && state.attacker === 'player') finishBout(false); }, 500);
+        }
+      } else {
+        finishBout(true);
+      }
+    }
+  }
+
+  // --- Input (works directly with VR hand/air-tap cursor, mouse, touch) ---
+  cv.addEventListener('click', (e) => {
+    const r = cv.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (cv.width / r.width);
+    const py = (e.clientY - r.top) * (cv.height / r.height);
+    for (let i = hitTargets.length - 1; i >= 0; i--) {
+      const t = hitTargets[i];
+      if (px >= t.x && px <= t.x + t.w && py >= t.y && py <= t.y + t.h) {
+        t.action();
+        break;
+      }
+    }
+  });
+
+  // --- 3D Projection ---
+  function project(x, y, z, W, H) {
+    const cy = y - 1.5, cz = z - 3.0;
+    const pitch = 0.32;
+    const ry = cy * Math.cos(pitch) - cz * Math.sin(pitch);
+    const rz = cy * Math.sin(pitch) + cz * Math.cos(pitch);
+    const d = -rz;
+    if (d < 0.2) return null;
+    const f = Math.min(W, H) * 0.92;
+    return { x: W * 0.5 + (x / d) * f, y: H * 0.48 - (ry / d) * f, s: f / d };
+  }
+
+  function drawQuad3D(pts3, fill, stroke, W, H) {
+    const pts = pts3.map(p => project(p[0], p[1], p[2], W, H));
+    if (pts.some(p => !p)) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+
+  function drawCard(x, y, w, h, card, faceUp, highlight, angle = 0) {
+    ctx.save();
+    ctx.translate(x + w * 0.5, y + h * 0.5);
+    ctx.rotate(angle);
+    const r = Math.max(5, Math.min(12, w * 0.1));
+    ctx.beginPath();
+    ctx.roundRect(-w * 0.5, -h * 0.5, w, h, r);
+    if (!faceUp) {
+      ctx.fillStyle = '#1f3b5c';
+      ctx.fill();
+      ctx.strokeStyle = '#d4af5a';
+      ctx.lineWidth = Math.max(1.5, w * 0.03);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(-w * 0.38, -h * 0.4, w * 0.76, h * 0.8, r * 0.6);
+      ctx.strokeStyle = 'rgba(255,255,255,.35)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#faf7f0';
+      ctx.fill();
+      ctx.strokeStyle = highlight ? '#ffd43b' : '#2c3e50';
+      ctx.lineWidth = highlight ? Math.max(3, w * 0.06) : Math.max(1.2, w * 0.02);
+      ctx.stroke();
+      ctx.fillStyle = SUIT_COLOR[card.s];
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = `bold ${Math.max(12, w * 0.28)}px system-ui,sans-serif`;
+      ctx.fillText(RANK_LABEL[card.r], -w * 0.42, -h * 0.44);
+      ctx.font = `${Math.max(12, w * 0.24)}px system-ui,sans-serif`;
+      ctx.fillText(card.s, -w * 0.42, -h * 0.18);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `${Math.max(18, w * 0.54)}px system-ui,sans-serif`;
+      ctx.fillText(card.s, 0, h * 0.06);
+    }
+    ctx.restore();
+  }
+
+  function draw() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = Math.round(innerWidth * dpr);
+    const H = Math.round(innerHeight * dpr);
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    hitTargets = [];
+
+    // Background
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#161b22');
+    bg.addColorStop(0.5, '#1e272e');
+    bg.addColorStop(1, '#0e1318');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Table
+    drawQuad3D([[-3.1, -0.08, -2.0], [3.1, -0.08, -2.0], [3.1, -0.08, 2.0], [-3.1, -0.08, 2.0]], '#5c3a21', '#2c1a0e', W, H);
+    drawQuad3D([[-2.85, 0, -1.75], [2.85, 0, -1.75], [2.85, 0, 1.75], [-2.85, 0, 1.75]], '#1d5e3a', '#134227', W, H);
+
+    // Status
+    ctx.fillStyle = state.phase === 'over' ? '#ffd43b' : '#f5efe2';
+    ctx.font = `bold ${Math.max(16, H * 0.042)}px system-ui,sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(state.status, W * 0.5, H * 0.065);
+    ctx.font = `${Math.max(12, H * 0.025)}px system-ui,sans-serif`;
+    ctx.fillStyle = SUIT_COLOR[state.trump] === '#c92a2a' ? '#ff8787' : '#cbd5e1';
+    ctx.fillText(`Козырь: ${state.trump}   |   Колода: ${state.deck.length}   |   Бито: ${state.discard}`, W * 0.5, H * 0.11);
+
+    // Bot hand
+    const bn = state.bot.length;
+    for (let i = 0; i < bn; i++) {
+      const off = (i - (bn - 1) * 0.5) * 0.34;
+      const p = project(off, 0.25, -1.45, W, H);
+      if (!p) continue;
+      const cw = p.s * 0.44, ch = cw * 1.42;
+      drawCard(p.x - cw * 0.5, p.y - ch * 0.5, cw, ch, null, false, false, off * 0.06);
+    }
+
+    // Deck + sideways trump
+    const dp = project(-2.15, 0.12, -0.1, W, H);
+    if (dp) {
+      const cw = dp.s * 0.5, ch = cw * 1.42;
+      if (state.deck.length > 0) {
+        drawCard(dp.x - cw * 0.3, dp.y - ch * 0.5, cw, ch, state.trumpCard, true, false, Math.PI / 2);
+        if (state.deck.length > 1) drawCard(dp.x - cw * 0.5, dp.y - ch * 0.5 - 3, cw, ch, null, false, false, 0);
+      } else {
+        ctx.strokeStyle = 'rgba(255,255,255,.3)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(dp.x - cw * 0.5, dp.y - ch * 0.5, cw, ch);
+        ctx.fillStyle = SUIT_COLOR[state.trump] === '#c92a2a' ? '#ff8787' : '#e2e8f0';
+        ctx.font = `bold ${Math.max(16, cw * 0.6)}px system-ui,sans-serif`;
+        ctx.fillText(state.trump, dp.x, dp.y);
+      }
+    }
+
+    // Table bouts
+    const tn = state.table.length;
+    for (let i = 0; i < tn; i++) {
+      const pair = state.table[i];
+      const tx = (i - (tn - 1) * 0.5) * 0.72;
+      const p = project(tx, 0.08, -0.05, W, H);
+      if (!p) continue;
+      const cw = p.s * 0.54, ch = cw * 1.42;
+      drawCard(p.x - cw * 0.5, p.y - ch * 0.5, cw, ch, pair.atk, true, false, -0.04);
+      if (pair.def) drawCard(p.x - cw * 0.38, p.y - ch * 0.44, cw, ch, pair.def, true, false, 0.14);
+    }
+
+    // Action buttons (large for easy hand control)
+    const addBtn = (label, col, bx, by, bw, bh, action) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 12);
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,.45)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = `bold ${Math.max(13, bh * 0.4)}px system-ui,sans-serif`;
+      ctx.fillText(label, bx + bw * 0.5, by + bh * 0.5);
+      ctx.restore();
+      hitTargets.push({ x: bx, y: by, w: bw, h: bh, action });
+    };
+
+    const bw = Math.max(110, W * 0.14), bh = Math.max(46, H * 0.085);
+    addBtn('Новая игра', '#2b3a4a', W - bw - 16, 16, bw, bh * 0.8, newGame);
+    if (state.phase === 'attack' && state.attacker === 'player' && state.table.length > 0 && state.table.every(p => p.def)) {
+      addBtn('БИТО', '#2f9e44', W - bw - 18, H * 0.48 - bh * 0.5, bw, bh, playerActionBito);
+    }
+    if (state.phase === 'defend' && state.attacker === 'bot' && state.table.some(p => !p.def)) {
+      addBtn('ВЗЯТЬ', '#c92a2a', W - bw - 18, H * 0.48 - bh * 0.5, bw, bh, playerActionTake);
+    }
+    if (state.phase === 'over') {
+      addBtn('ЕЩЁ РАЗ', '#e3b94f', W * 0.5 - bw * 0.65, H * 0.48 - bh * 0.6, bw * 1.3, bh * 1.1, newGame);
+    }
+
+    // Player hand (large, easy to hit)
+    const pn = state.player.length;
+    const spread = Math.min(0.5, 2.4 / Math.max(1, pn));
+    for (let i = 0; i < pn; i++) {
+      const c = state.player[i];
+      const playable = canPlayCard(c);
+      const hx = (i - (pn - 1) * 0.5) * spread;
+      const hy = 0.2 + (playable ? 0.08 : 0);
+      const p = project(hx, hy, 1.36, W, H);
+      if (!p) continue;
+      const cw = p.s * 0.44, ch = cw * 1.42;
+      const bx = p.x - cw * 0.5, by = p.y - ch * 0.5;
+      drawCard(bx, by, cw, ch, c, true, playable, hx * 0.05);
+      if (playable) hitTargets.push({ x: bx, y: by, w: cw, h: ch, action: () => playerPlayCard(i) });
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  newGame();
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
